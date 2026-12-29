@@ -1,178 +1,50 @@
 # Repository Guidelines
 
-## Project Structure & Module Organization
-- `src/index.ts` defines the worker and capabilities.
-- `.examples/` has focused samples (sync, tool, automation, OAuth).
-- Generated: `dist/` build output, `workers.json` CLI config.
+## Project Structure
+- `src/index.ts` defines the worker and its only capability, the `ouraDailySync` sync.
+- `README.md` covers setup, deploys, and refreshing older rows.
+- Not in Git: `dist/` build output and `workers.json`, which holds the worker ID.
 
-## Worker & Capability API (SDK)
-- `@project-ajax/sdk` provides `Worker`, schema helpers, and builders; `@project-ajax/cli` powers `npx workers ...`.
-- Capability keys are unique strings used by the CLI (e.g., `npx workers exec tasksSync`).
+## Protecting the live database
+- Update the existing worker. Never deploy unless `workers.json` contains its ID:
+  without the file, `ntn` creates a new worker and a second database.
+- Don't rename `ouraDailySync` or change the primary key (`Entry`) casually. The live
+  database is linked by that key, and rows are matched by `Entry` (for example, `2/15/26`).
+- Schema changes are applied to the live database on deploy and can drop data.
+- Pause the sync before deploying, and check `ntn workers databases list` before resuming.
+- Never print tokens. Don't run `ntn workers env pull`.
 
-```ts
-import { Worker } from "@project-ajax/sdk";
-import * as Builder from "@project-ajax/sdk/builder";
-import * as Schema from "@project-ajax/sdk/schema";
+## Sync behavior
+- `mode: "incremental"`: rows the sync doesn't return are left alone.
+- Each cycle covers today plus 30 days, or `OURA_LOOKBACK_DAYS` if set, in batches of 90 days.
+- Missing values must stay blank. Use `numberOrBlank`, never 0.
+- Match Oura records on their own `day`, never by position: endpoints disagree on
+  whether `end_date` is inclusive.
+- Dates and times are in Pacific time.
+- A failed Oura request must throw, so existing rows aren't overwritten with blanks.
 
-const worker = new Worker();
-export default worker;
+## Commands
+- Node >= 22 and npm >= 10.9.2.
+- `npm run check`: type-check only.
+- `npm run build`: compile to `dist/`.
+- `ntn workers sync trigger ouraDailySync`: run the sync and save to Notion.
+- `ntn workers exec ouraDailySync`: test the code without saving.
+- `ntn workers deploy`: update the live worker. See the README first.
+- The old `npx workers` commands no longer work.
 
-worker.sync("tasksSync", {
-  primaryKeyProperty: "ID",
-  schema: { defaultName: "Tasks", properties: { Name: Schema.title(), ID: Schema.richText() } },
-  execute: async (_state, { notion }) => ({
-    changes: [{ type: "upsert", key: "1", properties: { Name: Builder.title("Write docs"), ID: Builder.richText("1") } }],
-    hasMore: false,
-  }),
-});
+## SDK
+- The code uses `@project-ajax/sdk`, which is discontinued but still deploys with `ntn`.
+- Its replacement is `@notionhq/workers`. It declares databases separately with
+  `worker.database()`, and a database and a sync can't share a key. When migrating, keep
+  `ouraDailySync` as the database key and rename the sync.
 
-worker.tool("sayHello", {
-  title: "Say Hello",
-  description: "Return a greeting",
-  schema: { type: "object", properties: { name: { type: "string" } }, required: ["name"], additionalProperties: false },
-  execute: ({ name }, { notion }) => `Hello, ${name}`,
-});
+## Coding Style
+- TypeScript with `strict` enabled. Use tabs for indentation.
+- Capability keys in lowerCamelCase.
 
-worker.automation("sendWelcomeEmail", {
-  title: "Send Welcome Email",
-  description: "Runs from a database automation",
-  execute: async (event, { notion }) => {},
-});
+## Testing
+- No test runner configured. Validate with `npm run check` and `ntn workers exec`.
 
-worker.oauth("googleAuth", { name: "my-google-auth", provider: "google" });
-```
-
-- All `execute` handlers receive a Notion SDK client in the second argument as `context.notion`.
-
-- For user-managed OAuth, supply `name`, `authorizationEndpoint`, `tokenEndpoint`, `clientId`, `clientSecret`, and `scope` (optional: `authorizationParams`, `callbackUrl`, `accessTokenExpireMs`).
-
-### Sync
-#### Strategy and Pagination
-
-Syncs run in a "sync cycle": a back-to-back chain of `execute` calls that starts at a scheduled trigger and ends when an execution returns `hasMore: false`. By default, syncs run every 30 minutes. Set `schedule` to an interval like `"15m"`, `"1h"`, `"1d"` (min `"1m"`, max `"7d"`), or `"continuous"` to run as fast as possible.
-
-- Always use pagination, when available. Returning too many changes in one execution will fail. Start with batch sizes of ~100 changes.
-- `mode=replace` is simpler, and fine for smaller syncs (<10k)
-- Use `mode=incremental` when the sync could return a lot of data (>10k), eg for SaaS tools like Salesforce or Stripe
-- When using `mode=incremental`, emit delete markers as needed if easy to do (below)
-
-**Sync strategy (`mode`):**
-- `replace`: each sync cycle must return the full dataset. After the final `hasMore: false`, any records not seen during that cycle are deleted.
-- `incremental`: each sync cycle returns a subset of the full dataset (usually the changes since the last run). Deletions must be explicit via `{ type: "delete", key: "..." }`. Records not mentioned are left unchanged.
-
-**How pagination works:**
-1. Return a batch of changes with `hasMore: true` and a `nextState` value
-2. The runtime calls `execute` again with that state
-3. Continue until you return `hasMore: false`
-
-**Example replace sync:**
-
-```ts
-worker.sync("paginatedSync", {
-  mode: "replace",
-  primaryKeyProperty: "ID",
-  schema: { defaultName: "Records", properties: { Name: Schema.title(), ID: Schema.richText() } },
-  execute: async (state, { notion }) => {
-    const page = state?.page ?? 1;
-    const pageSize = 100;
-    const { items, hasMore } = await fetchPage(page, pageSize);
-    return {
-      changes: items.map((item) => ({
-        type: "upsert",
-        key: item.id,
-        properties: { Name: Builder.title(item.name), ID: Builder.richText(item.id) },
-      })),
-      hasMore,
-      nextState: hasMore ? { page: page + 1 } : undefined,
-    };
-  },
-});
-```
-
-**State types:** The `nextState` can be any serializable value—a cursor string, page number, timestamp, or complex object. Type your execute function's `state` to match.
-
-**Incremental example (changes only, with deletes):**
-```ts
-worker.sync("incrementalSync", {
-  primaryKeyProperty: "ID",
-  mode: "incremental",
-  schema: { defaultName: "Records", properties: { Name: Schema.title(), ID: Schema.richText() } },
-  execute: async (state, { notion }) => {
-    const { upserts, deletes, nextCursor } = await fetchChanges(state?.cursor);
-    return {
-      changes: [
-        ...upserts.map((item) => ({
-          type: "upsert",
-          key: item.id,
-          properties: { Name: Builder.title(item.name), ID: Builder.richText(item.id) },
-        })),
-        ...deletes.map((id) => ({ type: "delete", key: id })),
-      ],
-      hasMore: Boolean(nextCursor),
-      nextState: nextCursor ? { cursor: nextCursor } : undefined,
-    };
-  },
-});
-```
-
-#### Relations
-
-Two syncs can relate to one another using `Schema.relation(relatedSyncKey)` and `Builder.relation(primaryKey)` entries inside an array.
-
-```ts
-worker.sync("projectsSync", {
-	primaryKeyProperty: "Project ID",
-  ...
-});
-
-// Example sync worker that syncs sample tasks to a database
-worker.sync("tasksSync", {
-	primaryKeyProperty: "Task ID",
-  ...
-	schema: {
-    ...
-		properties: {
-      ...
-			Project: Schema.relation("projectsSync"),
-		},
-	},
-
-	execute: async () => {
-		// Return sample tasks as database entries
-    const tasks = fetchTasks()
-		const changes = tasks.map((task) => ({
-			type: "upsert" as const,
-			key: task.id,
-			properties: {
-        ...
-				Project: [Builder.relation(task.projectId)],
-			},
-		}));
-
-		return {
-			changes,
-			hasMore: false,
-		};
-	},
-});
-```
-
-## Build, Test, and Development Commands
-- Node >= 22 and npm >= 10.9.2 (see `package.json` engines).
-- `npm run dev`: run `src/index.ts` with live reload.
-- `npm run build`: compile TypeScript to `dist/`.
-- `npm run check`: type-check only (no emit).
-- `npx workers auth login [--env=dev]`: connect to a Notion workspace.
-- `npx workers deploy`: build and publish capabilities.
-- `npx workers exec <capability>`: run a sync or tool.
-
-## Coding Style & Naming Conventions
-- TypeScript with `strict` enabled; keep types explicit when shaping I/O.
-- Use tabs for indentation; capability keys in lowerCamelCase.
-
-## Testing Guidelines
-- No test runner configured; validate with `npm run check` and a deploy/exec loop.
-
-## Commit & Pull Request Guidelines
-- Messages typically use `feat(scope): ...`, `TASK-123: ...`, or version bumps.
-- PRs should describe changes, list commands run, and update examples if behavior changes.
+## Commits and Pull Requests
+- Messages use `feat(scope): ...`, `fix(scope): ...`, and similar.
+- PRs should describe the changes and list the commands run.
