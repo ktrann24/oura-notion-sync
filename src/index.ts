@@ -7,10 +7,47 @@ export default worker;
 
 const PACIFIC_TZ = "America/Los_Angeles";
 
+// How many days back each sync cycle refreshes, in addition to today.
+// Override with the OURA_LOOKBACK_DAYS secret for a one-time backfill.
+const DEFAULT_LOOKBACK_DAYS = 30;
+
+// Days per execute call. Each call makes one request per Oura endpoint.
+const BATCH_DAYS = 90;
+
 // Format a Date as YYYY-MM-DD in Pacific time.
 // toISOString() returns UTC, which can be a day ahead when running in the evening PT.
 function toPacificDateStr(date: Date): string {
 	return date.toLocaleDateString("en-CA", { timeZone: PACIFIC_TZ });
+}
+
+// Shift a YYYY-MM-DD date by whole days. Works on the calendar date in UTC so
+// daylight saving changes can't skip or repeat a day.
+function addDays(dateStr: string, days: number): string {
+	const date = new Date(`${dateStr}T00:00:00Z`);
+	date.setUTCDate(date.getUTCDate() + days);
+	return date.toISOString().slice(0, 10);
+}
+
+function getLookbackDays(): number {
+	const raw = process.env.OURA_LOOKBACK_DAYS;
+	if (!raw) return DEFAULT_LOOKBACK_DAYS;
+	const days = Number(raw);
+	if (!Number.isInteger(days) || days < 0) {
+		throw new Error(`OURA_LOOKBACK_DAYS must be a whole number of days, got "${raw}"`);
+	}
+	return days;
+}
+
+// Build a number value, leaving the cell blank when there is no data.
+// Builder.number(NaN) is the SDK's empty value. Writing 0 instead would drag
+// down averages on days the ring wasn't worn.
+function numberOrBlank(value: number | null | undefined) {
+	return Builder.number(value ?? NaN);
+}
+
+// Convert seconds to hours with one decimal, keeping missing values missing.
+function toHours(seconds: number | null | undefined): number | null {
+	return seconds == null ? null : Math.round((seconds / 3600) * 10) / 10;
 }
 
 // Format an ISO timestamp as e.g. "10:32 PM" in Pacific time.
@@ -23,77 +60,56 @@ function formatPacificTime(isoTimestamp: string): string {
 	});
 }
 
-// Fetch one Oura API collection and return its `data` array.
+// Fetch every record in an Oura API collection between two days (inclusive).
 // Throws on a failed response so the sync fails loudly and leaves existing
-// Notion entries untouched, instead of upserting zeroed-out entries.
-// Note: end_date is non-inclusive across all Oura endpoints.
+// Notion entries untouched, instead of upserting blank entries.
+// Oura endpoints disagree on whether end_date is inclusive, so this asks for one
+// extra day. Callers must match records on their own day, never on position.
 async function fetchOura(
 	endpoint: string,
 	token: string,
-	startDate: string,
-	endDate: string,
+	firstDay: string,
+	lastDay: string,
 ): Promise<any[]> {
 	const url = new URL(`https://api.ouraring.com/v2/usercollection/${endpoint}`);
-	url.searchParams.set("start_date", startDate);
-	url.searchParams.set("end_date", endDate);
+	url.searchParams.set("start_date", firstDay);
+	url.searchParams.set("end_date", addDays(lastDay, 1));
 
-	const response = await fetch(url.toString(), {
-		headers: { Authorization: `Bearer ${token}` },
-	});
-	if (!response.ok) {
-		throw new Error(
-			`Oura API ${endpoint} request failed: ${response.status} ${response.statusText}`,
-		);
-	}
-	const body = await response.json();
-	return body.data ?? [];
+	const records: any[] = [];
+	let nextToken: string | null = null;
+	do {
+		if (nextToken) url.searchParams.set("next_token", nextToken);
+		const response = await fetch(url.toString(), {
+			headers: { Authorization: `Bearer ${token}` },
+		});
+		if (!response.ok) {
+			throw new Error(
+				`Oura API ${endpoint} request failed: ${response.status} ${response.statusText}`,
+			);
+		}
+		const body: any = await response.json();
+		records.push(...(body.data ?? []));
+		nextToken = body.next_token ?? null;
+	} while (nextToken);
+	return records;
 }
 
-type SessionStats = {
-	wakeTime: string | null;
-	totalSleepSeconds: number;
-	deepSleepHours: number;
-	remSleepHours: number;
-	sleepEfficiency: number;
-	hrv: number;
-	lowestHeartRate: number | null;
-};
-
-const emptySessionStats: SessionStats = {
-	wakeTime: null,
-	totalSleepSeconds: 0,
-	deepSleepHours: 0,
-	remSleepHours: 0,
-	sleepEfficiency: 0,
-	hrv: 0,
-	lowestHeartRate: null,
-};
-
-// Extract wake time, sleep durations, efficiency, HRV, and lowest heart rate
-// from a single Oura sleep session.
-function extractSessionStats(session: any): SessionStats {
-	return {
-		wakeTime: session.bedtime_end ? formatPacificTime(session.bedtime_end) : null,
-		totalSleepSeconds: session.total_sleep_duration ?? 0,
-		deepSleepHours:
-			session.deep_sleep_duration != null
-				? Math.round((session.deep_sleep_duration / 3600) * 10) / 10
-				: 0,
-		remSleepHours:
-			session.rem_sleep_duration != null
-				? Math.round((session.rem_sleep_duration / 3600) * 10) / 10
-				: 0,
-		sleepEfficiency: session.efficiency ?? 0,
-		hrv: session.average_hrv ?? 0,
-		lowestHeartRate: session.lowest_heart_rate ?? null,
-	};
+// Pick the main sleep session for a day: the longest long_sleep, or the longest
+// session of any type if there is no long_sleep.
+function findMainSession(sessions: any[], day: string): any | undefined {
+	const daySessions = sessions.filter((session) => session.day === day);
+	const longSleeps = daySessions.filter((session) => session.type === "long_sleep");
+	const candidates = longSleeps.length > 0 ? longSleeps : daySessions;
+	return candidates.sort(
+		(a, b) => (b.total_sleep_duration ?? 0) - (a.total_sleep_duration ?? 0),
+	)[0];
 }
 
-// Combined Oura Daily Sync - runs once daily
+// Combined Oura Daily Sync - runs twice daily
 worker.sync("ouraDailySync", {
 	primaryKeyProperty: "Entry",
 	mode: "incremental",
-	schedule: "1d",
+	schedule: "12h",
 	schema: {
 		defaultName: "Oura Daily Stats",
 		databaseIcon: Builder.notionIcon("activity"),
@@ -123,46 +139,35 @@ worker.sync("ouraDailySync", {
 			throw new Error("OURA_ACCESS_TOKEN not set");
 		}
 
-		// Batch processing: fetch 5 days at a time
-		const batchSize = 5;
-		// Start from today (offset 0) and work backward to cover last 30 days
-		const currentOffset = state?.currentDayOffset ?? 0;
-
-		if (currentOffset > 30) {
-			// All days processed (0-30 days ago)
+		// Work backward from today (offset 0) through the lookback window
+		const lookbackDays = getLookbackDays();
+		const startOffset = state?.currentDayOffset ?? 0;
+		if (startOffset > lookbackDays) {
 			return { changes: [], hasMore: false };
 		}
+		const endOffset = Math.min(lookbackDays, startOffset + BATCH_DAYS - 1);
+
+		const today = toPacificDateStr(new Date());
+		const newestDay = addDays(today, -startOffset);
+		const oldestDay = addDays(today, -endOffset);
+
+		const dailySleepData = await fetchOura("daily_sleep", token, oldestDay, newestDay);
+		// One extra day, because a day's bedtime comes from the next day's session
+		const sleepSessions = await fetchOura("sleep", token, oldestDay, addDays(newestDay, 1));
+		const readinessData = await fetchOura("daily_readiness", token, oldestDay, newestDay);
+		const activityData = await fetchOura("daily_activity", token, oldestDay, newestDay);
+		const tagsData = await fetchOura("enhanced_tag", token, oldestDay, newestDay);
 
 		const changes: any[] = [];
-		const endOffset = Math.min(30, currentOffset + batchSize - 1);
 
 		// Process days in this batch (from recent to older)
-		for (let dayOffset = currentOffset; dayOffset <= endOffset; dayOffset++) {
-			const targetDate = new Date();
-			targetDate.setDate(targetDate.getDate() - dayOffset);
-			const dateStr = toPacificDateStr(targetDate);
-
-			const nextDay = new Date(targetDate);
-			nextDay.setDate(nextDay.getDate() + 1);
-			const nextDayStr = toPacificDateStr(nextDay);
-
-			// Sleep sessions need two days of data:
-			// - day === dateStr: for wake time, sleep duration, heart rate
-			// - day === nextDayStr: for bedtime (bedtime_start of next session)
-			// end_date is non-inclusive, so add one more day to include nextDayStr
-			const sleepQueryEndDay = new Date(nextDay);
-			sleepQueryEndDay.setDate(sleepQueryEndDay.getDate() + 1);
-			const sleepQueryEndStr = toPacificDateStr(sleepQueryEndDay);
-
-			// end_date is non-inclusive in the Oura API, so use nextDayStr to include dateStr
-			const dailySleepData = await fetchOura("daily_sleep", token, dateStr, nextDayStr);
-			const sleepSessions = await fetchOura("sleep", token, dateStr, sleepQueryEndStr);
-			const readinessData = await fetchOura("daily_readiness", token, dateStr, nextDayStr);
-			const activityData = await fetchOura("daily_activity", token, dateStr, nextDayStr);
-			const tagsData = await fetchOura("enhanced_tag", token, dateStr, nextDayStr);
+		for (let dayOffset = startOffset; dayOffset <= endOffset; dayOffset++) {
+			const dateStr = addDays(today, -dayOffset);
+			const nextDayStr = addDays(dateStr, 1);
 
 			// Format tags: custom tags use custom_name, built-in tags use tag_type_code
-			const tagsList = tagsData.map((tag: any) => {
+			const dayTags = tagsData.filter((tag: any) => tag.start_day === dateStr);
+			const tagsList = dayTags.map((tag: any) => {
 				let name = "";
 				if (tag.tag_type_code === "custom" && tag.custom_name) {
 					// Custom tags: use the user-defined name directly
@@ -185,47 +190,17 @@ worker.sync("ouraDailySync", {
 			const tagsFormatted = tagsList.length > 0 ? tagsList.join(", ") : "";
 
 			// Combine data for this date
-			const dailySleep = dailySleepData[0];
-			const readiness = readinessData[0];
-			const activity = activityData[0];
-
-			// Find the main (long) sleep session for this day, falling back to any session
-			const relevantSession =
-				sleepSessions.find((session: any) => session.day === dateStr && session.type === "long_sleep") ??
-				sleepSessions.find((session: any) => session.day === dateStr);
-
-			let stats: SessionStats;
-			if (relevantSession) {
-				stats = extractSessionStats(relevantSession);
-			} else {
-				// Fallback: use the longest session if we can't find one matching the day,
-				// but take the lowest heart rate seen across all sessions
-				console.log("No session found for day", dateStr, ", falling back to longest session");
-				let longestSession: any = null;
-				let lowestHeartRate: number | null = null;
-
-				for (const session of sleepSessions) {
-					if (
-						session.total_sleep_duration != null &&
-						session.total_sleep_duration > (longestSession?.total_sleep_duration ?? 0)
-					) {
-						longestSession = session;
-					}
-					if (session.lowest_heart_rate != null) {
-						if (lowestHeartRate === null || session.lowest_heart_rate < lowestHeartRate) {
-							lowestHeartRate = session.lowest_heart_rate;
-						}
-					}
-				}
-
-				stats = longestSession ? extractSessionStats(longestSession) : { ...emptySessionStats };
-				stats.lowestHeartRate = lowestHeartRate;
-			}
+			const dailySleep = dailySleepData.find((record: any) => record.day === dateStr);
+			const readiness = readinessData.find((record: any) => record.day === dateStr);
+			const activity = activityData.find((record: any) => record.day === dateStr);
+			const session = findMainSession(sleepSessions, dateStr);
+			const totalSleepSeconds: number = session?.total_sleep_duration ?? 0;
 
 			// Bedtime comes from the NEXT day's session (day === nextDayStr),
 			// because that session's bedtime_start is when you went to bed tonight.
-			const nextSession = sleepSessions.find(
-				(session: any) => session.day === nextDayStr && session.type === "long_sleep",
+			const nextSession = findMainSession(
+				sleepSessions.filter((s: any) => s.type === "long_sleep"),
+				nextDayStr,
 			);
 			const bedtime = nextSession?.bedtime_start
 				? formatPacificTime(nextSession.bedtime_start)
@@ -233,20 +208,16 @@ worker.sync("ouraDailySync", {
 
 			// Format total sleep as "X hrs Y min"
 			let totalSleepFormatted = "";
-			if (stats.totalSleepSeconds > 0) {
-				const hours = Math.floor(stats.totalSleepSeconds / 3600);
-				const minutes = Math.floor((stats.totalSleepSeconds % 3600) / 60);
+			if (totalSleepSeconds > 0) {
+				const hours = Math.floor(totalSleepSeconds / 3600);
+				const minutes = Math.floor((totalSleepSeconds % 3600) / 60);
 				totalSleepFormatted = `${hours} hrs ${minutes} min`;
 			}
 
 			// Determine if ring was worn - if sleep score and readiness score are both 0 or null, ring wasn't worn
 			const ringWorn = (dailySleep?.score != null && dailySleep.score > 0) ||
 			                 (readiness?.score != null && readiness.score > 0) ||
-			                 stats.totalSleepSeconds > 0;
-
-			// Calculate total sleep in hours (decimal) for charts
-			const totalSleepHours =
-				stats.totalSleepSeconds > 0 ? Math.round((stats.totalSleepSeconds / 3600) * 10) / 10 : 0;
+			                 totalSleepSeconds > 0;
 
 			// Format entry as M/D/YY (e.g., "2/15/26")
 			const [yr, mo, dy] = dateStr.split("-");
@@ -259,19 +230,20 @@ worker.sync("ouraDailySync", {
 				properties: {
 					Entry: Builder.title(entryLabel),
 					Date: Builder.date(dateStr),
-					"Sleep Score": Builder.number(dailySleep?.score ?? 0),
-					"Readiness Score": Builder.number(readiness?.score ?? 0),
-					"Activity Score": Builder.number(activity?.score ?? 0),
+					"Sleep Score": numberOrBlank(dailySleep?.score),
+					"Readiness Score": numberOrBlank(readiness?.score),
+					"Activity Score": numberOrBlank(activity?.score),
 					"Total Sleep": Builder.richText(totalSleepFormatted),
-					"Total Sleep (Hours)": Builder.number(totalSleepHours),
-					"Resting Heart Rate": Builder.number(stats.lowestHeartRate ?? 0),
+					"Total Sleep (Hours)": numberOrBlank(toHours(totalSleepSeconds || null)),
+					"Resting Heart Rate": numberOrBlank(session?.lowest_heart_rate),
 					"Bedtime": Builder.richText(bedtime ?? ""),
-					"Wake Time": Builder.richText(stats.wakeTime ?? ""),
-					"Deep Sleep (Hours)": Builder.number(stats.deepSleepHours),
-					"REM Sleep (Hours)": Builder.number(stats.remSleepHours),
-					"Sleep Efficiency": Builder.number(stats.sleepEfficiency),
-					"HRV": Builder.number(stats.hrv),
-					"Steps": Builder.number(activity?.steps ?? 0),
+					"Wake Time": Builder.richText(session?.bedtime_end ? formatPacificTime(session.bedtime_end) : ""),
+					"Deep Sleep (Hours)": numberOrBlank(toHours(session?.deep_sleep_duration)),
+					"REM Sleep (Hours)": numberOrBlank(toHours(session?.rem_sleep_duration)),
+					"Sleep Efficiency": numberOrBlank(session?.efficiency),
+					"HRV": numberOrBlank(session?.average_hrv),
+					// Oura reports 0 steps for days the ring was off, so treat 0 as no data
+					"Steps": numberOrBlank(activity?.steps || null),
 					"Tags": Builder.richText(tagsFormatted),
 					"Ring Worn": Builder.checkbox(ringWorn),
 				},
@@ -283,8 +255,8 @@ worker.sync("ouraDailySync", {
 
 		return {
 			changes,
-			hasMore: nextOffset <= 30,
-			nextState: nextOffset <= 30 ? { currentDayOffset: nextOffset } : undefined,
+			hasMore: nextOffset <= lookbackDays,
+			nextState: nextOffset <= lookbackDays ? { currentDayOffset: nextOffset } : undefined,
 		};
 	},
 });

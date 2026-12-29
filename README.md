@@ -1,3 +1,20 @@
+# Oura to Notion Sync
+
+`ouraDailySync` copies Oura sleep, readiness, activity, and tag data into the
+"Oura Daily Stats" database. It runs every 12 hours and refreshes today plus the
+last 30 days. Days without data are left blank, not set to 0.
+
+Set `OURA_ACCESS_TOKEN` with `npx workers secrets set`. To refresh older rows once,
+deploy, then widen the window temporarily:
+
+```shell
+npx workers secrets set OURA_LOOKBACK_DAYS=370
+npx workers exec ouraDailySync
+npx workers secrets rm OURA_LOOKBACK_DAYS
+```
+
+The rest of this file is the general guide to Notion Workers.
+
 # Notion Worker
 
 A worker is a small Node/TypeScript program hosted by Notion
